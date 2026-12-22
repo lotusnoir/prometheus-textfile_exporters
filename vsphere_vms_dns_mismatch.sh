@@ -259,7 +259,7 @@ MAX_JOBS="${MAX_JOBS:-80}"
 
 SSH_TIMEOUT="${SSH_TIMEOUT:-30}"
 
-SSH_OPTS="${SSH_OPTS:--o StrictHostKeyChecking=no -o ConnectTimeout=$SSH_TIMEOUT -o BatchMode=no}"
+SSH_OPTS="${SSH_OPTS:--o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=$SSH_TIMEOUT -o BatchMode=no}"
 
 ############################################################################
 ### Step 1: Authenticate to vSphere API
