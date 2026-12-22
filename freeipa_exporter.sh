@@ -333,7 +333,6 @@ if command -v getcert &>/dev/null; then
                 if [ -n "$expires_epoch" ] && [ "$expires_epoch" -gt 0 ] 2>/dev/null; then
                     now_epoch=$(date +%s)
                     days_left=$(( (expires_epoch - now_epoch) / 86400 ))
-                    days_left=$(get_int "$days_left")
 
                     if [ -n "$CERT_NICKNAME" ]; then
                         cert_id="$CERT_NICKNAME"

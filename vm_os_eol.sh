@@ -34,7 +34,7 @@ declare -A EOL_TABLE=(
   ["debian|buster"]="10:2024-06-30"
   ["debian|bullseye"]="11:2026-08-31"
   ["debian|bookworm"]="12:2028-06-30"
-  ["debian|trixie"]="13:2028-08-09"
+  ["debian|trixie"]="13:2030-06-30"
 
   # --- Ubuntu --- (standard/main support end, NOT Ubuntu Pro ESM)
   ["ubuntu|xenial"]="16.04:2021-04-30"
@@ -129,7 +129,7 @@ fi
 VERSION="${ENTRY%%:*}"
 EOL_DATE="${ENTRY##*:}"
 EOL_EPOCH=$(date -u -d "${EOL_DATE}" +%s)
-NOW_EPOCH="${EPOCHSECONDS}"
+NOW_EPOCH="${EPOCHSECONDS:-$(date +%s)}"   # EPOCHSECONDS needs bash 5+
 REMAINING=$(( EOL_EPOCH - NOW_EPOCH ))
 IS_EOL=0
 (( REMAINING < 0 )) && IS_EOL=1

@@ -69,10 +69,9 @@
 #
 #  SECURITY NOTE:
 #                SSH passwords are never passed on any command line (which
-#                would leak them via `ps`). They are piped to sshpass via
-#                stdin (-p file descriptor /dev/stdin), and go through
-#                xargs/bash -c only as positional parameters of a function
-#                call, never interpolated into a shell string.
+#                would leak them via `ps`). They are written to one
+#                file per login in a 0700 temp directory (removed on
+#                exit), which sshpass reads through file descriptor 3.
 #
 #       AUTHOR:  Philippe LEAL
 #      VERSION: 3.0
@@ -112,19 +111,6 @@ GLOBAL_TIMEOUT="${GLOBAL_TIMEOUT:-900}"
 
 VSPHERE_SESSION_ID=""
 VSPHERE_URL=""
-
-# shellcheck disable=SC2206
-SSH_OPTS=(
-    -o NumberOfPasswordPrompts=1
-    -o PasswordAuthentication=yes
-    -o PubkeyAuthentication=no
-    -o KbdInteractiveAuthentication=no
-    -o StrictHostKeyChecking=no
-    -o UserKnownHostsFile=/dev/null
-    -o GlobalKnownHostsFile=/dev/null
-    -o ConnectTimeout="$SSH_TIMEOUT"
-    -o BatchMode=no
-)
 
 ############################################################################
 ### Fatal (emits scrape_error metric before exiting)
@@ -301,7 +287,19 @@ ssh_test() {
 
     local vm_name="$1"
     local user="$2"
-    local pass="$3"
+
+    # Defined here: bash cannot export arrays to the xargs workers.
+    local ssh_opts=(
+        -o NumberOfPasswordPrompts=1
+        -o PasswordAuthentication=yes
+        -o PubkeyAuthentication=no
+        -o KbdInteractiveAuthentication=no
+        -o StrictHostKeyChecking=no
+        -o UserKnownHostsFile=/dev/null
+        -o GlobalKnownHostsFile=/dev/null
+        -o ConnectTimeout="$SSH_TIMEOUT"
+        -o BatchMode=no
+    )
 
     local start_us end_us delta_us latency ssh_err status err_file
 
@@ -309,12 +307,12 @@ ssh_test() {
     start_us=${EPOCHREALTIME/./}
 
     # Password passed via file descriptor 3 (sshpass -d3): never on the
-    # command line, never in an env var dump — only this process can read it.
+    # command line nor in the environment.
     if sshpass -d3 ssh \
-        "${SSH_OPTS[@]}" \
+        "${ssh_opts[@]}" \
         "${user}@${vm_name}" \
         "exit" \
-        >/dev/null 2>"$err_file" 3<<< "$pass"
+        >/dev/null 2>"$err_file" 3< "${SSH_PASS_DIR}/${user}"
     then
         end_us=${EPOCHREALTIME/./}
         delta_us=$((10#$end_us - 10#$start_us))
@@ -332,27 +330,34 @@ ssh_test() {
 }
 
 export -f ssh_test classify_ssh_error
-export SSH_OPTS
+export SSH_TIMEOUT
 
 ############################################################################
 ### Step 3: Build and run the SSH job queue
 ############################################################################
 
-JOB_QUEUE="$(mktemp)"
+JOB_QUEUE="$(mktemp)" || fatal "Unable to create a temporary file"
+SSH_PASS_DIR="$(mktemp -d)" || fatal "Unable to create a temporary directory"
+export SSH_PASS_DIR
 
-# Appended to the existing trap: removes the job queue on top of closing
-# the vSphere session.
-trap 'cleanup; rm -f "$JOB_QUEUE"' EXIT
+# Appended to the existing trap: removes the job queue and the password files
+# on top of closing the vSphere session.
+trap 'cleanup; rm -f "$JOB_QUEUE"; rm -rf "$SSH_PASS_DIR"' EXIT
+
+# mktemp -d creates the directory with mode 0700.
+for USER in "${!SSH_USERS[@]}"; do
+    printf '%s\n' "${SSH_USERS[$USER]}" > "${SSH_PASS_DIR}/${USER}"
+done
 
 for VM_NAME in "${VM_LIST[@]}"; do
     for USER in "${!SSH_USERS[@]}"; do
-        printf '%s\0%s\0%s\0' "$VM_NAME" "$USER" "${SSH_USERS[$USER]}" >> "$JOB_QUEUE"
+        printf '%s\0%s\0' "$VM_NAME" "$USER" >> "$JOB_QUEUE"
     done
 done
 
 timeout --signal=KILL "$GLOBAL_TIMEOUT" \
-    xargs -0 -r -n 3 -P "$MAX_JOBS" \
-        bash -c 'ssh_test "$1" "$2" "$3"' _ \
+    xargs -0 -r -n 2 -P "$MAX_JOBS" \
+        bash -c 'ssh_test "$1" "$2"' _ \
         < "$JOB_QUEUE"
 
 if [[ $? -eq 137 ]]; then

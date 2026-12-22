@@ -29,7 +29,11 @@
 ############################################################################
 
 LOG_FILE="/var/log/postfix.log"
-STATE_FILE="/var/tmp/postfix.state"
+# The state file is eval'ed when loaded: it must live in a directory that only
+# the user running this script can write to (never /tmp or /var/tmp).
+STATE_DIR="${POSTFIX_STATE_DIR:-/var/lib/postfix_exporter}"
+STATE_FILE="${STATE_DIR}/postfix.state"
+OLD_STATE_FILE="/var/tmp/postfix.state"
 TEMP_STATE="${STATE_FILE}.$$"
 
 # Default values
@@ -54,6 +58,21 @@ declare -A count_relay_cum
 # ---------------------------------------------------------------------------
 # Load previous state
 # ---------------------------------------------------------------------------
+
+if [[ ! -d "$STATE_DIR" ]] && ! mkdir -p -m 700 "$STATE_DIR"; then
+    echo "ERROR: cannot create state directory $STATE_DIR" >&2
+    exit 1
+fi
+
+# One-time migration from the former location, only if we own the file.
+if [[ ! -e "$STATE_FILE" && -f "$OLD_STATE_FILE" && ! -L "$OLD_STATE_FILE" && -O "$OLD_STATE_FILE" ]]; then
+    mv "$OLD_STATE_FILE" "$STATE_FILE"
+fi
+
+if [[ -f "$STATE_FILE" && ! -O "$STATE_FILE" ]]; then
+    echo "ERROR: $STATE_FILE is not owned by the current user, refusing to load it" >&2
+    exit 1
+fi
 
 if [[ -f "$STATE_FILE" ]]; then
     while IFS='=' read -r key value; do
@@ -508,51 +527,35 @@ if (( offset < current_size )); then
 
     # Update labelled counters
     for key in "${!auth_fail_user_inc[@]}"; do
-        auth_fail_user_cum["$key"]=$(
-            ((${auth_fail_user_cum["$key"]:-0} + auth_fail_user_inc["$key"]))
-        )
+        auth_fail_user_cum["$key"]=$(( ${auth_fail_user_cum["$key"]:-0} + ${auth_fail_user_inc["$key"]:-0} ))
     done
 
     for key in "${!bounce_by_client_reason_inc[@]}"; do
-        bounce_by_client_reason_cum["$key"]=$(
-            ((${bounce_by_client_reason_cum["$key"]:-0} + bounce_by_client_reason_inc["$key"]))
-        )
+        bounce_by_client_reason_cum["$key"]=$(( ${bounce_by_client_reason_cum["$key"]:-0} + ${bounce_by_client_reason_inc["$key"]:-0} ))
     done
 
     for key in "${!count_sender_inc[@]}"; do
-        count_sender_cum["$key"]=$(
-            ((${count_sender_cum["$key"]:-0} + count_sender_inc["$key"]))
-        )
+        count_sender_cum["$key"]=$(( ${count_sender_cum["$key"]:-0} + ${count_sender_inc["$key"]:-0} ))
     done
 
     for key in "${!count_sasl_inc[@]}"; do
-        count_sasl_cum["$key"]=$(
-            ((${count_sasl_cum["$key"]:-0} + count_sasl_inc["$key"]))
-        )
+        count_sasl_cum["$key"]=$(( ${count_sasl_cum["$key"]:-0} + ${count_sasl_inc["$key"]:-0} ))
     done
 
     for key in "${!count_client_inc[@]}"; do
-        count_client_cum["$key"]=$(
-            ((${count_client_cum["$key"]:-0} + count_client_inc["$key"]))
-        )
+        count_client_cum["$key"]=$(( ${count_client_cum["$key"]:-0} + ${count_client_inc["$key"]:-0} ))
     done
 
     for key in "${!count_domain_inc[@]}"; do
-        count_domain_cum["$key"]=$(
-            ((${count_domain_cum["$key"]:-0} + count_domain_inc["$key"]))
-        )
+        count_domain_cum["$key"]=$(( ${count_domain_cum["$key"]:-0} + ${count_domain_inc["$key"]:-0} ))
     done
 
     for key in "${!count_recipient_domain_inc[@]}"; do
-        count_recipient_domain_cum["$key"]=$(
-            ((${count_recipient_domain_cum["$key"]:-0} + count_recipient_domain_inc["$key"]))
-        )
+        count_recipient_domain_cum["$key"]=$(( ${count_recipient_domain_cum["$key"]:-0} + ${count_recipient_domain_inc["$key"]:-0} ))
     done
 
     for key in "${!count_relay_inc[@]}"; do
-        count_relay_cum["$key"]=$(
-            ((${count_relay_cum["$key"]:-0} + count_relay_inc["$key"]))
-        )
+        count_relay_cum["$key"]=$(( ${count_relay_cum["$key"]:-0} + ${count_relay_inc["$key"]:-0} ))
     done
 
     offset=$current_size

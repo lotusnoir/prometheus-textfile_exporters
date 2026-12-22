@@ -16,6 +16,8 @@
 set -euo pipefail
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# apt/dpkg/rpm output is parsed below: it must not be translated.
+export LC_ALL=C
 
 #-------------------------------------------------------------------------------
 # Architecture
@@ -81,48 +83,34 @@ if ((${#upgradable_list[@]} > 0)); then
             pkg_origin_cache["$pkg"]="$origin"
     done < <(
         awk -v arch="$arch" '
-        function trim(s) {
-            sub(/^[[:space:]]+/, "", s)
-            sub(/[[:space:]]+$/, "", s)
-            return s
-        }
-
-        /^[[:alnum:].+:-]+:$/ {
+        # Package header: "bash:"
+        /^[^[:space:]]+:$/ {
             pkg=$0
             sub(/:$/, "", pkg)
             candidate=""
-            repo=""
+            in_candidate=0
             next
         }
 
-        /^Candidate:/ {
-            candidate=$0
-            sub(/^Candidate:[[:space:]]*/, "", candidate)
+        $1 == "Candidate:" {
+            candidate=$2
             next
         }
 
-        /https:\/\// && / Packages$/ {
-            line=trim($0)
-
-            # Expected:
-            # 500 https://repo.example/debian bookworm/main amd64 Packages
-            n=split(line, f, /[[:space:]]+/)
-
-            if (n >= 4) {
-                repo=f[2]
-                distro=f[3]
-            }
-
+        # Version line, 5 leading characters then the version:
+        #  *** 5.2.21-2ubuntu4 500
+        #      5.2.21-2ubuntu4 500
+        /^ \*\*\* / || /^     [^[:space:]]/ {
+            version=($1 == "***" ? $2 : $1)
+            in_candidate=(version == candidate)
             next
         }
 
-        candidate != "" && repo != "" {
-            version=trim($0)
-
-            if (version == candidate) {
-                printf "%s\t%s:%s/%s\n", pkg, repo, distro, arch
-                repo=""
-            }
+        # Source line below a version, the first one of the candidate wins:
+        #         500 https://repo.example/debian bookworm/main amd64 Packages
+        in_candidate && $NF == "Packages" {
+            printf "%s\t%s:%s/%s\n", pkg, $2, $3, arch
+            in_candidate=0
         }
         ' <<< "$policy_output"
     )
@@ -180,7 +168,7 @@ fi
 
 ts=0
 
-if [[ -f "$stamp_file" ]]; then
+if [[ -e "$stamp_file" ]]; then
     ts=$(stat -c %Y "$stamp_file" 2>/dev/null || echo 0)
 fi
 

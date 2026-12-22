@@ -28,6 +28,9 @@ set -euo pipefail
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
+# apt/dpkg/rpm output is parsed below: it must not be translated.
+export LC_ALL=C
+
 #-------------------------------------------------------------------------------
 # Configuration
 #-------------------------------------------------------------------------------
@@ -49,92 +52,101 @@ require_root() {
 # Debian / Ubuntu
 #-------------------------------------------------------------------------------
 
+# Every value is the full dpkg Version of a kernel image package, revision
+# included ("6.1.140-1", "7.0.0-56.56~24.04.1"): on Ubuntu the revision is the
+# only part that changes between two kernels.
+
 detect_debian_kernel() {
 
     local running_release
-    local running_package
-    local running_info
-    local running_status
-    local running_version
-    local installed
-    local available
+    local package
+    local status
+    local version
+    local meta
+    local images
+    local candidate
 
     running_release=$(uname -r)
 
     #---------------------------------------------------------------------------
-    # Kernel package corresponding to the running kernel
-    #
-    # linux-image-<release>
-    #
-    # uname -r reports the Debian ABI-suffixed release (e.g. "5.10.0-44-amd64"),
-    # which uses a different numbering scheme than the package Version used
-    # for LATEST_INSTALLED_KERNEL / LATEST_AVAILABLE_KERNEL (e.g. "5.10.257").
-    # Look up the dpkg Version of the running kernel package instead, so all
-    # three values are expressed in the same format and are comparable.
+    # Running kernel: version of the package providing it
     #---------------------------------------------------------------------------
 
-    running_package="linux-image-${running_release}"
+    RUNNING_KERNEL=""
 
-    running_info=$(
-        dpkg-query -W -f='${Status}\t${Version}' "$running_package" 2>/dev/null
-    ) || true
+    for package in "linux-image-${running_release}" "linux-image-unsigned-${running_release}"; do
+        IFS=$'\t' read -r status version < <(
+            dpkg-query -W -f='${Status}\t${Version}\n' "$package" 2>/dev/null
+        ) || true
 
-    IFS=$'\t' read -r running_status running_version <<< "$running_info"
+        if [[ "${status:-}" == "install ok installed" && -n "${version:-}" ]]; then
+            RUNNING_KERNEL="$version"
+            break
+        fi
+    done
 
-    if [[ "$running_status" == "install ok installed" && -n "$running_version" ]]; then
-        # Remove Debian revision (e.g. "5.10.257-1" -> "5.10.257")
-        RUNNING_KERNEL="${running_version%%-*}"
-    else
-        # Fall back to uname -r (ABI-suffixed release). Not directly
-        # comparable to the installed/available versions, but avoids
-        # leaving RUNNING_KERNEL empty.
-        RUNNING_KERNEL="${running_release%%+*}"
+    if [[ -z "$RUNNING_KERNEL" ]]; then
+        # Fall back to uname -r. Not comparable to the installed/available
+        # versions, but avoids leaving RUNNING_KERNEL empty.
+        RUNNING_KERNEL="$running_release"
         SCRAPE_ERROR=1
     fi
 
     #---------------------------------------------------------------------------
-    # Latest installed real kernel package
-    #
-    # dpkg-query is significantly cheaper than parsing dpkg --list.
+    # Latest installed kernel image (removed packages and debug symbols ignored)
     #---------------------------------------------------------------------------
 
-    installed=$(
-        dpkg-query \
-            -W \
-            -f='${binary:Package} ${Version}\n' \
-            'linux-image-[0-9]*' 2>/dev/null |
-        awk '
-            $1 !~ /:amd64$/ {
-                print $2
-            }
-            $1 ~ /:amd64$/ {
-                print $2
-            }
+    LATEST_INSTALLED_KERNEL=$(
+        dpkg-query -W -f='${Status}\t${Package}\t${Version}\n' 'linux-image-*' 2>/dev/null |
+        awk -F'\t' '
+            $1 == "install ok installed" &&
+            $2 ~ /^linux-image-(unsigned-)?[0-9]/ &&
+            $2 !~ /-dbg(sym)?$/ { print $3 }
         ' |
         sort -V |
         tail -n1
     ) || true
 
-    if [[ -n "$installed" ]]; then
-        # Remove Debian revision if present.
-        LATEST_INSTALLED_KERNEL="${installed%%-*}"
-    else
+    if [[ -z "$LATEST_INSTALLED_KERNEL" ]]; then
         LATEST_INSTALLED_KERNEL="unknown"
         SCRAPE_ERROR=1
     fi
 
     #---------------------------------------------------------------------------
     # Latest available kernel
+    #
+    # The installed meta package (linux-image-amd64, linux-image-generic,
+    # linux-image-generic-hwe-24.04...) decides which kernel gets installed.
+    # Its own version may use another format ("5.15.0.122.122"), so follow its
+    # dependency to the real image package and use that candidate version.
     #---------------------------------------------------------------------------
 
-    available=$(
-        apt-cache policy linux-image-amd64 2>/dev/null |
-        awk '$1 == "Candidate:" { print $2; exit }'
+    LATEST_AVAILABLE_KERNEL=$(
+        dpkg-query -W -f='${Status}\t${Package}\n' 'linux-image-*' 2>/dev/null |
+        awk -F'\t' '
+            $1 == "install ok installed" &&
+            $2 !~ /^linux-image-(unsigned-)?[0-9]/ { print $2 }
+        ' |
+        while IFS= read -r meta; do
+            images=$(
+                apt-cache show --no-all-versions "$meta" 2>/dev/null |
+                grep -E '^Depends:' |
+                grep -oE 'linux-image-(unsigned-)?[0-9][^ ,|]*'
+            ) || true
+
+            for package in $images; do
+                candidate=$(
+                    apt-cache policy "$package" 2>/dev/null |
+                    awk '$1 == "Candidate:" { print $2 }'
+                ) || true
+                [[ -z "$candidate" || "$candidate" == "(none)" ]] || printf '%s\n' "$candidate"
+            done
+        done |
+        sort -V |
+        tail -n1
     ) || true
 
-    if [[ -n "$available" && "$available" != "(none)" ]]; then
-        LATEST_AVAILABLE_KERNEL="${available%%-*}"
-    else
+    if [[ -z "$LATEST_AVAILABLE_KERNEL" ]]; then
         LATEST_AVAILABLE_KERNEL="unknown"
         SCRAPE_ERROR=1
     fi
@@ -171,8 +183,9 @@ detect_rpm_kernel() {
     #---------------------------------------------------------------------------
 
     latest_installed=$(
+        # grep drops the "package kernel is not installed" message.
         rpm -q --last kernel 2>/dev/null |
-        head -n1
+        grep -m1 '^kernel-[0-9]'
     ) || true
 
     if [[ -n "$latest_installed" ]]; then
@@ -267,18 +280,6 @@ detect_rpm_kernel() {
         LATEST_AVAILABLE_KERNEL="$LATEST_INSTALLED_KERNEL"
 
     fi
-
-    #---------------------------------------------------------------------------
-    # RHEL/Rocky/Oracle kernel releases carry an extra trailing micro number
-    # (e.g. "211.55.1"). Strip it so all kernel values look like
-    # "6.12.0-211.55" instead of "6.12.0-211.55.1".
-    # Applied uniformly to all three values so the mismatch comparison
-    # below stays consistent.
-    #---------------------------------------------------------------------------
-
-    RUNNING_KERNEL="${RUNNING_KERNEL%.*}"
-    LATEST_INSTALLED_KERNEL="${LATEST_INSTALLED_KERNEL%.*}"
-    LATEST_AVAILABLE_KERNEL="${LATEST_AVAILABLE_KERNEL%.*}"
 }
 
 #-------------------------------------------------------------------------------

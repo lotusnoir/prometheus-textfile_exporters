@@ -107,6 +107,7 @@ VSPHERE_URL=""
 VSPHERE_SESSION_ID=""
 VSPHERE_CURL_CONFIG=""
 VSPHERE_TEMPFILE_COOKIE=""
+WORK_DIR=""
 
 # Arrays cannot be exported in bash: env vars are plain space-separated
 # strings and are split here into real arrays.
@@ -156,9 +157,12 @@ cleanup() {
             >/dev/null 2>&1 || true
     fi
     rm -f "${VSPHERE_TEMPFILE_COOKIE:-}" "${VSPHERE_CURL_CONFIG:-}"
+    [[ -z "$WORK_DIR" ]] || rm -rf "$WORK_DIR"
 }
 
-trap cleanup EXIT
+# NOTE: the trap is set inside vsphere_generate_prometheus_metrics, because
+# that function runs in a background subshell: the parent shell never sees
+# the session id nor the temp file names.
 
 # ------------------------------------------------------------------------------
 # Fatal: emit a valid (minimal) Prometheus output before exiting, so a
@@ -239,20 +243,22 @@ vsphere_get_ticket() {
 }
 
 # ------------------------------------------------------------------------------
-# curl wrapper: on failure, flags SCRAPE_ERROR instead of letting an empty/
-# broken response silently propagate into the metrics.
+# curl wrapper: on failure (including HTTP >= 400), flags the error instead of
+# letting an empty/broken response silently propagate into the metrics.
+# Always called from a subshell (pipe), so the flag is a file: a variable
+# would be lost.
 # ------------------------------------------------------------------------------
 
 api_get() {
     local url="$1" response
 
     response="$(
-        curl "${CURL_ARGS[@]}" -b "$VSPHERE_TEMPFILE_COOKIE" "$url"
+        curl "${CURL_ARGS[@]}" --fail -b "$VSPHERE_TEMPFILE_COOKIE" "$url"
     )"
 
     if [[ -z "$response" ]] || ! jq -e . >/dev/null 2>&1 <<< "$response"; then
         echo "WARNING: empty/invalid response from $url" >&2
-        SCRAPE_ERROR=1
+        : > "${WORK_DIR}/scrape_error"
         echo "{}"
         return
     fi
@@ -316,6 +322,11 @@ get_tag_info() {
 
 vsphere_generate_prometheus_metrics() {
 
+    trap cleanup EXIT
+    trap 'exit 143' TERM
+
+    WORK_DIR="$(mktemp -d)" || fatal "Unable to create a temporary directory"
+
     load_vsphere_credentials
     vsphere_get_ticket
 
@@ -367,7 +378,8 @@ vsphere_generate_prometheus_metrics() {
     mapfile -t tag_cat_ids < <(vsphere_list_tags_category)
 
     declare -A tag_categories
-    category_tmpdir="$(mktemp -d)"
+    category_tmpdir="${WORK_DIR}/categories"
+    mkdir "$category_tmpdir"
 
     for cat_id in "${tag_cat_ids[@]}"; do
         wait_for_slot
@@ -391,7 +403,8 @@ vsphere_generate_prometheus_metrics() {
     declare -A tag_category_name  # tag_id -> category NAME (not id)
     declare -A base_tag_names     # tag_id -> tag name
 
-    tag_tmpdir="$(mktemp -d)"
+    tag_tmpdir="${WORK_DIR}/tags"
+    mkdir "$tag_tmpdir"
 
     for tag_id in "${tag_ids[@]}"; do
         wait_for_slot
@@ -464,6 +477,8 @@ vsphere_generate_prometheus_metrics() {
     # Scrape error
     # ==========================================================================
 
+    [[ ! -e "${WORK_DIR}/scrape_error" ]] || SCRAPE_ERROR=1
+
     echo "# HELP ${METRIC_NAME}_scrape_error 1 if an error occurred during parsing"
     echo "# TYPE ${METRIC_NAME}_scrape_error gauge"
     echo "${METRIC_NAME}_scrape_error $SCRAPE_ERROR"
@@ -479,6 +494,9 @@ main_pid=$!
 
 (
     sleep "$GLOBAL_TIMEOUT"
+    # TERM first so the cleanup trap runs (it waits for the current curl).
+    kill "$main_pid" 2>/dev/null
+    sleep "$((CURL_MAX_TIME * 2 + 5))"
     kill -9 "$main_pid" 2>/dev/null
 ) >/dev/null 2>&1 &
 watcher_pid=$!
@@ -488,9 +506,12 @@ if wait "$main_pid"; then
     wait "$watcher_pid" 2>/dev/null
     exit 0
 else
+    main_rc=$?
     kill "$watcher_pid" 2>/dev/null
     wait "$watcher_pid" 2>/dev/null
-    echo "ERROR: script exceeded GLOBAL_TIMEOUT=${GLOBAL_TIMEOUT}s or failed" >&2
+    # Below 128, fatal() already printed the error and the scrape_error metric.
+    (( main_rc >= 128 )) || exit "$main_rc"
+    echo "ERROR: script exceeded GLOBAL_TIMEOUT=${GLOBAL_TIMEOUT}s or was killed" >&2
     echo "# HELP ${METRIC_NAME}_scrape_error 1 if an error occurred during parsing"
     echo "# TYPE ${METRIC_NAME}_scrape_error gauge"
     echo "${METRIC_NAME}_scrape_error 1"
